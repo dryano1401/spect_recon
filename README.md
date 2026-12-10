@@ -122,6 +122,22 @@ loaded beds at the same gantry angles. Counts are as stored in the file (no deca
 correction). **Save statistics (CSV)** writes `projection_stats_<time>.csv` and
 `projection_stats_selections_<time>.csv`; **Save results (CSV)** writes them too.
 
+**Dead time** (same tab, code in `projstats.py` and `deadtime.py`). The projection files hold no dead-time or
+count-rate field, so the loss is estimated: the recorded rate of all energy windows together, per head and
+projection, goes through a paralyzable model, `recorded = true * exp(-true * tau)`, with the **Dead-time constant**
+`tau` you enter (default 0.55 us, the estimate for this camera; remembered between sessions). A table lists, for every
+bed and head, the mean and largest rate, the estimated loss and the correction factor. The windows cover the spectrum
+up to the top of the photopeak window only, so the true wide-spectrum rate, and with it the loss, is somewhat higher
+than shown.
+
+**Measure effect on the reconstruction** reconstructs every loaded bed twice with the current settings, without and
+with the correction, and lists the change of the whole image, of the hot region (largest region above the VOI
+threshold) and of its voxels, next to what the counts alone predict. The correction tells OSEM that each projection
+counted for only `1/factor` of its dwell (`E[P] = w * A f + S`); the scatter estimate comes from the recorded data,
+which lost the same share. The normal reconstructions are **not** corrected. Source test (6 x 8, rows
+24-104, tau 0.55 us): bed 1 records about 2,900 counts/s per head, loss 0.16 %, image +0.16 % (hot region +0.17 %);
+beds 2 and 3 about 0.01 %. With an exaggerated 20 us constant the image follows the prediction (+6.5 % both).
+
 1. **Reference + information**: reconstructs the bed, thresholds a target VOI, and computes per-view Fisher information
    with the reconstruction's own projector (attenuation, depth-dependent resolution, scatter). Both heads acquire
    together, so everything is per gantry **stop**. Plots: target information by angle and head, the predicted cost of

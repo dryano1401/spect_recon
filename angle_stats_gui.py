@@ -9,6 +9,7 @@ import numpy as np
 from PyQt6 import QtCore, QtWidgets
 
 import angle_info as ai
+import deadtime as dtm
 import projstats as pst
 import wholebody as wb
 from gui import PlotPanel
@@ -17,6 +18,10 @@ WIN_COLS = ["Bed", "Energy window", "Total counts", "Per head", "Per projection:
             "Counts / s", "Total at chosen dwell"]
 SEL_COLS = ["Selection", "Stops", "Seconds per stop", "Photopeak counts, this bed", "% of full scan", "Photopeak counts, all beds",
             "Scan time, this bed"]
+DT_COLS = ["Bed", "Head", "All-window rate: mean (counts / s)", "max (counts / s)", "Estimated loss: mean %", "max %",
+           "Correction factor: mean", "max"]
+IMP_COLS = ["Bed", "Rows", "Expected from the counts %", "Whole image total %", "Hot region total %",
+            "Voxels in hot region: smallest %", "largest %", "Factor spread between projections %"]
 
 
 def _n(x) -> str:
@@ -54,6 +59,7 @@ class StatsMixin:
 
     def _init_stats_state(self):
         self._stats_cache: dict = {}          # ProjectionSet.key -> window_stats
+        self._dt_impact: dict | None = None   # {"tau": us, "rows": [deadtime.impact dicts], "note": settings text}
 
     def _build_stats_tab(self):
         w = QtWidgets.QWidget()
@@ -65,7 +71,7 @@ class StatsMixin:
         lv = QtWidgets.QVBoxLayout(low)
         lv.setContentsMargins(0, 0, 0, 0)
         self.stats_lbl = QtWidgets.QTextBrowser()
-        self.stats_lbl.setMaximumHeight(96)
+        self.stats_lbl.setMaximumHeight(150)
         lv.addWidget(self.stats_lbl)
         self.stats_table = _table(WIN_COLS)
         self.stats_table.setToolTip("Counts as stored in the file, per energy window. A projection is one head at one "
@@ -76,7 +82,37 @@ class StatsMixin:
                                         "stop set on tab 3 (expected value: the acquired counts of those stops, scaled by "
                                         "the dwell).")
         lv.addWidget(self.stats_sel_table, 2)
+        self.stats_dt_table = _table(DT_COLS)
+        self.stats_dt_table.setToolTip("Estimated dead-time loss of each head, from the recorded count rate of all energy "
+                                       "windows together and the dead-time constant below (paralyzable model). Mean and "
+                                       "largest value over the projections. An estimate for information only: nothing is "
+                                       "corrected in the reconstruction.")
+        lv.addWidget(self.stats_dt_table, 2)
+        self.stats_imp_table = _table(IMP_COLS)
+        self.stats_imp_table.setToolTip("Change of the reconstructed image when the dead-time loss is corrected, per bed: "
+                                        "each bed is reconstructed twice with the settings on the left, without and with "
+                                        "the correction. Positive = the uncorrected image is that much too low.")
+        self.stats_imp_table.setVisible(False)
+        lv.addWidget(self.stats_imp_table, 2)
         row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Dead-time constant"))
+        self.stats_tau = QtWidgets.QDoubleSpinBox()
+        self.stats_tau.setRange(0.0, 20.0)
+        self.stats_tau.setDecimals(2)
+        self.stats_tau.setSingleStep(0.05)
+        self.stats_tau.setSuffix(" \u00b5s")
+        self.stats_tau.setValue(float(self.settings.value("deadtime_us", 0.55)))
+        self.stats_tau.setKeyboardTracking(False)
+        self.stats_tau.setToolTip("Dead-time constant of the camera for this isotope, in microseconds, measured against "
+                                  "the wide-spectrum count rate. 0 switches the estimate off. Remembered between sessions.")
+        self.stats_tau.valueChanged.connect(self._on_stats_tau)
+        row.addWidget(self.stats_tau)
+        self.stats_imp_btn = QtWidgets.QPushButton("Measure effect on the reconstruction (all beds)")
+        self.stats_imp_btn.setToolTip("Reconstructs every loaded bed twice with the settings on the left (2 "
+                                      "reconstructions per bed), without and with the dead-time correction, and lists "
+                                      "the difference. The normal reconstructions are not changed.")
+        self.stats_imp_btn.clicked.connect(self.run_deadtime_impact)
+        row.addWidget(self.stats_imp_btn)
         btn = QtWidgets.QPushButton("Save statistics (CSV)...")
         btn.clicked.connect(self.save_stats_dialog)
         row.addWidget(btn)
@@ -87,6 +123,41 @@ class StatsMixin:
         split.setStretchFactor(1, 3)
         v.addWidget(split)
         return w
+
+    def _on_stats_tau(self, v):
+        self.settings.setValue("deadtime_us", float(v))
+        self._dt_impact = None                 # measured for another constant
+        self._draw_stats()
+
+    def run_deadtime_impact(self):
+        ps = self.cur()
+        if ps is None or not self.sets:
+            QtWidgets.QMessageBox.information(self, "Dead time", "Open projection data first.")
+            return
+        tau = self.stats_tau.value()
+        if tau <= 0:
+            QtWidgets.QMessageBox.information(self, "Dead time", "Set a dead-time constant above 0 first.")
+            return
+        if not self._check_ready(ps):
+            return
+        cfg, sets, ctx, frac = self._cfg(), list(self.sets), self.ctx, self._eval_settings().voi_frac
+
+        def job(progress, log, cancel):
+            return dtm.impact(ctx, sets, cfg, tau, voi_frac=frac, progress=progress, cancel=cancel, log=log)
+
+        def done(rows):
+            corr = [c for c, on in (("CT attenuation", cfg.attenuation), (f"DEW scatter k = {cfg.scatter_k:g}", cfg.scatter),
+                                    ("resolution recovery", cfg.psf)) if on]
+            self._dt_impact = {"tau": tau, "rows": rows,
+                               "note": f"OSEM {cfg.iterations} x {cfg.subsets}, " + (", ".join(corr) or "no corrections")}
+            self._draw_stats()
+            self.job_lbl.setText(f"Dead-time effect measured on {len(rows)} bed(s).")
+
+        self.start_job(job, done, "Measuring the dead-time effect on the reconstruction ...")
+
+    def _stats_deadtime_rows(self) -> list[dict]:
+        tau = self.stats_tau.value()
+        return [r for b in self.sets for r in pst.deadtime_stats(b, tau)] if tau > 0 else []
 
     # ------------------------------------------------------------------ data
     def _stats_for(self, ps) -> list[dict]:
@@ -136,6 +207,7 @@ class StatsMixin:
             self.stats_lbl.setHtml("Open projection data to see its count statistics.")
             _fill(self.stats_table, [])
             _fill(self.stats_sel_table, [])
+            _fill(self.stats_dt_table, [])
             self.stats_plot.canvas.draw_idle()
             return
         cfg = self._cfg()
@@ -160,6 +232,21 @@ class StatsMixin:
                                       _n(r["photopeak_counts_all_beds"]), f"{r['scan_time_s_bed'] / 60:.1f} min"]
                                      for r in sel])
 
+        dt = self._stats_deadtime_rows()
+        pc = lambda x: "above model limit" if x != x else f"{x:.2f}"          # noqa: E731  (NaN: rate too high)
+        _fill(self.stats_dt_table, [[r["bed"], str(r["head"]), _n(r["rate_mean_cps"]), _n(r["rate_max_cps"]),
+                                     pc(r["loss_mean_pct"]), pc(r["loss_max_pct"]),
+                                     "-" if r["factor_mean"] != r["factor_mean"] else f"{r['factor_mean']:.4f}",
+                                     "-" if r["factor_max"] != r["factor_max"] else f"{r['factor_max']:.4f}"] for r in dt])
+
+        names = {b.name for b in self.sets}
+        imp = [r for r in (self._dt_impact or {}).get("rows", []) if r["bed"] in names]
+        sg = lambda x: "-" if x != x else f"{x:+.2f}"                           # noqa: E731
+        _fill(self.stats_imp_table, [[r["bed"], r["rows"], sg(r["predicted_pct"]), sg(r["volume_pct"]), sg(r["hot_pct"]),
+                                      sg(r["hot_voxel_min_pct"]), sg(r["hot_voxel_max_pct"]),
+                                      f"{r['factor_spread_pct']:.2f}"] for r in imp])
+        self.stats_imp_table.setVisible(bool(imp))
+
         cur = next(r for r in self._stats_for(ps) if r["role"] == "photopeak")
         beds_pp = [next(r for r in self._stats_for(b) if r["role"] == "photopeak") for b in self.sets]
         lines = [f"<b>{ps.name}, photopeak window</b> ({cur['kev_lower']:.0f}-{cur['kev_upper']:.0f} keV): "
@@ -172,6 +259,19 @@ class StatsMixin:
         if frac < 1.0:
             lines.append(f"At <b>{frac * t0:.2f} s per stop</b> (set on tab 3) this bed would hold about "
                          f"{_n(cur['total'] * frac)} photopeak counts, {_n(cur['proj_mean'] * frac)} per projection.")
+        here = [r for r in dt if r["bed"] == ps.name]
+        if here:
+            worst = max(here, key=lambda r: r["rate_max_cps"])
+            lines.append(f"<b>Dead time</b> (constant {self.stats_tau.value():.2f} \u00b5s, paralyzable): all windows "
+                         f"together record up to {_n(worst['rate_max_cps'])} counts / s per head in this bed; estimated "
+                         f"loss up to {pc(max(r['loss_max_pct'] for r in here))} %. Not corrected in the reconstruction.")
+        mine = [r for r in imp if r["bed"] == ps.name]
+        if mine:
+            r = mine[0]
+            lines.append(f"<b>Effect on the reconstruction</b> ({self._dt_impact['note']}): correcting the loss changes "
+                         f"this bed's whole image by {sg(r['volume_pct'])} % and its hot region (at least "
+                         f"{r['hot_threshold_pct']:.0f} % of the maximum, {r['hot_voxels']} voxels) by {sg(r['hot_pct'])} %; "
+                         f"the counts alone predict {sg(r['predicted_pct'])} %.")
         lines.append("A projection is one head at one gantry stop. Counts are as stored in the file, whole detector, with "
                      "no decay, dead-time or sensitivity correction.")
         self.stats_lbl.setHtml("<br>".join(lines))
@@ -209,6 +309,20 @@ class StatsMixin:
                 w = csv.DictWriter(fh, fieldnames=list(sel[0].keys()))
                 w.writeheader()
                 w.writerows([{k: ("" if v is None else v) for k, v in r.items()} for r in sel])
+        dt = self._stats_deadtime_rows()
+        if dt:
+            names.append(f"projection_stats_deadtime_{stamp}.csv")
+            with open(Path(folder) / names[-1], "w", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(dt[0].keys()))
+                w.writeheader()
+                w.writerows(dt)
+        imp = (self._dt_impact or {}).get("rows", [])
+        if imp:
+            names.append(f"projection_stats_deadtime_effect_{stamp}.csv")
+            with open(Path(folder) / names[-1], "w", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(imp[0].keys()))
+                w.writeheader()
+                w.writerows(imp)
         return names
 
     def save_stats_dialog(self):

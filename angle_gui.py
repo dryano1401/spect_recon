@@ -946,6 +946,16 @@ count rate, and the total scaled to the seconds per stop set on tab 3. The lower
 scan of each listed selection of stops would hold (this bed, and all loaded beds at the same gantry angles). These are
 the counts as stored in the file: no decay, dead-time or sensitivity correction. <b>Save statistics (CSV)</b> writes
 both tables; they are also written by <b>Save results (CSV)</b>.</p>
+<p><b>Dead time.</b> The files hold no dead-time value, so the loss is estimated from the recorded count rate of all
+energy windows together, per head and projection, with a paralyzable detector model and the <b>Dead-time constant</b>
+you enter (in microseconds; measured for the camera and isotope). The table gives, per bed and head, the rate, the
+estimated loss and the correction factor. The stored windows end at the top of the photopeak window, so the true
+wide-spectrum rate and the loss are somewhat higher than shown. <b>Measure effect on the reconstruction</b>
+reconstructs every loaded bed twice with the settings on the left, without and with the correction (each projection
+is treated as having counted for 1/factor of its dwell), and lists how much the whole image, the hot region and its
+voxels change. A positive value means the uncorrected image is that much too low. The loss differs between beds, so
+an uncorrected whole-body image is not uniformly low. The normal reconstructions and saved volumes are not
+corrected.</p>
 <h3>Angle selections (tab "3. Angle selection")</h3>
 <p>A <b>selection</b> is a set of gantry stops; the other stops are left out, as if the camera had skipped them. Each
 selection is reconstructed with the same OSEM settings and compared with the reconstruction from all stops.</p>
