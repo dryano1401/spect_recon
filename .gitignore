@@ -1,0 +1,21 @@
+# Scan data never goes in the repository
+SourceTest/
+*.dcm
+*.npy
+*.npz
+*.nii
+*.nii.gz
+*.nrrd
+
+# Result files saved by the tools
+angle_*.csv
+projection_stats_*.csv
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local tool settings
+.claude/
