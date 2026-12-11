@@ -22,6 +22,7 @@ import angle_info as ai  # noqa: E402
 import ct as ctmod  # noqa: E402
 from angle_sel_gui import SelectionMixin, _spin  # noqa: E402
 from angle_stats_gui import StatsMixin  # noqa: E402
+from angle_study_gui import StudyMixin  # noqa: E402
 from angle_sug_gui import SuggestMixin  # noqa: E402
 import pipeline as pl  # noqa: E402
 from gui import JobWorker, PlotPanel  # noqa: E402
@@ -33,7 +34,7 @@ COLORS = {"uniform": "tab:gray", "proportional": "tab:blue", "crb_optimal": "tab
           "sparse_greedy": "tab:purple"}
 
 
-class AngleWindow(SuggestMixin, SelectionMixin, StatsMixin, QtWidgets.QMainWindow):
+class AngleWindow(SuggestMixin, SelectionMixin, StatsMixin, StudyMixin, QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP)
@@ -81,6 +82,11 @@ class AngleWindow(SuggestMixin, SelectionMixin, StatsMixin, QtWidgets.QMainWindo
                             "files that open in a DICOM viewer or in Python.")
         save_vol.clicked.connect(self.save_selection_volumes)
         lv.addWidget(save_vol)
+        study = QtWidgets.QPushButton("Batch protocol study (times x stops)...")
+        study.setToolTip("Runs a chosen mix of seconds per stop and numbers of stops on all loaded beds, compares each "
+                         "whole-body reconstruction with the full scan, and writes tables, figures and a report.")
+        study.clicked.connect(self.open_study_dialog)
+        lv.addWidget(study)
         lv.addStretch(1)
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -930,6 +936,16 @@ HELP_HTML = """
 <p>Which gantry angles carry the information about a target VOI? Can a chosen subset of the acquired angles,
 evenly spaced or not, give the same result as the full acquisition? And, separately, would a different split of the
 dwell time between angles help?</p>
+<h3>Batch protocol study</h3>
+<p><b>Batch protocol study (times x stops)...</b> runs a mix of seconds per stop and numbers of evenly spaced stops
+that you tick in a grid. Every combination is made from the loaded scan (unused stops dropped, shorter dwell by
+thinning), all loaded beds are reconstructed with the settings on the left and joined, and each shortened protocol is
+repeated with independent draws. Each whole-body image is compared with the full scan in regions defined once on the
+reference: the whole image, each bed, intensity bands (the low bands are the low-count part of the image) and hot-spot
+VOIs round the local maxima. The results folder receives a report with a methods text and tables, CSV files with every
+number, and figures as PNG and PDF. Nothing identifying is written (no names, dates or file paths). A stopped study
+continues where it was when it is run again into the same folder. The same study runs without the window with
+<code>python study_main.py</code> (see the README).</p>
 <h3>Scatter multiplier k</h3>
 <p>The scatter estimate is k &times; (photopeak width / scatter-window width) &times; the lower-window counts, smoothed.
 <b>k = 0.5</b> (the default) is the standard triple-energy-window formula with an empty upper window; with the 20%

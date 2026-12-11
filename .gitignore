@@ -19,3 +19,6 @@ venv/
 
 # Local tool settings
 .claude/
+
+# Protocol study results (may hold patient-derived numbers)
+studies/

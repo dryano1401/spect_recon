@@ -252,6 +252,49 @@ beds 2 and 3 about 0.01 %. With an exaggerated 20 us constant the image follows 
 This is one point-like source, which needs few angles; extended or multi-organ distributions will need more. Repeat on
 patient-like data before changing a protocol.
 
+## Batch protocol study
+
+Runs a chosen mix of acquisition times and numbers of gantry stops through the whole chain and compares every
+whole-body reconstruction with the full acquisition (all stops, full dwell), with the low-count behaviour in front.
+Code: `protocol_study.py` (engine), `study_figures.py`, `study_report.py`, `study_main.py` (command line),
+`angle_study_gui.py` (dialog).
+
+```
+python study_main.py DATA_FOLDER --out RESULTS --dwell 8,4,2,1 --stops 48,24,16,12 --draws 5
+python study_main.py DATA_FOLDER --out RESULTS --pairs 4x48,2x48,8x24      # only these: seconds x stops
+python study_main.py --out RESULTS --redraw                                # figures and report again, no reconstruction
+```
+
+or **Batch protocol study (times x stops)...** in the angle tool, which uses the reconstruction settings of the left
+panel and lets you tick the combinations in a grid.
+
+* **Protocols.** Evenly spaced stops at a dwell per stop, plus optional own stop sets. A shorter dwell is a binomial
+  share of every count (all energy windows together); unused stops are dropped. All loaded beds are reconstructed with
+  their full row range and joined.
+* **Draws.** Each shortened protocol is repeated with independent draws (`--draws`). A protocol at the full acquired
+  dwell has nothing to draw, so it runs once and its noise is not measured.
+* **Regions**, defined once on the reference after a 10 mm smoothing, the same voxels for every protocol: the whole
+  image, the active region, each bed, **intensity bands** (share of the reference maximum; the low bands are the
+  low-count part of the image) and **hot-spot VOIs** grown round the local maxima of the reference (at least 2 % of the
+  maximum, voxels above half the local peak within 40 mm), so the VOIs span a wide range of count levels. A label
+  volume (`--labels file.npy`, whole-body grid) adds your own VOIs.
+* **Measures.** Bias of each region total against the reference (mean over the draws), its standard deviation over
+  the draws divided by sqrt(1 - dwell/acquired dwell) (the draws share one data set, see Statistics), total error,
+  voxel NRMSE and correlation in the active region, photopeak counts in total, per bed and per projection, and
+  whether every VOI is within the tolerance (`--tol-bias`, `--tol-sd`; default 5 % and 10 %).
+* **Output folder.** `REPORT.md` (summary, methods text, tables, figure captions, limitations), `protocols.csv`,
+  `regions.csv`, `region_results.csv`, `draws.csv`, `results.json`, five figures as 300 dpi PNG and vector PDF
+  (protocol grid, bias by intensity band, VOI bias and noise by level, worst VOI against counts per projection,
+  coronal projections), and `cache/`.
+* **Continuing.** Finished reconstructions are remembered in `cache/`. Running again into the same folder with the same
+  data and reconstruction settings only computes what is missing, so a study can be stopped, or extended with more
+  protocols or draws.
+* **Privacy.** The output holds series descriptions and acquisition parameters only: no names, IDs, dates or file
+  paths.
+
+The bias is relative to the reference image, which has its own noise; regions are automatic, not organ contours;
+scan times are stops x dwell without gantry or bed motion. `REPORT.md` lists the limitations in full.
+
 ## Tests
 
 ```
