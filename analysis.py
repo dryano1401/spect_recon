@@ -43,11 +43,13 @@ def voi_bbox_rows(mask: np.ndarray, margin: int) -> tuple[int, int]:
 def measure(vol: np.ndarray, ref: np.ndarray, mask: np.ndarray, voxel_ml: float) -> dict:
     v, r = vol[mask], ref[mask]
     denom = float(np.sqrt((r ** 2).mean())) or 1.0
+    mean = float(v.mean())
     return {
         "voxels": int(mask.sum()),
         "total": float(v.sum()),                 # sum over the VOI (rate units x voxels)
-        "mean": float(v.mean()),
+        "mean": mean,
         "max": float(v.max()),
+        "cov_pct": 100.0 * float(v.std()) / mean if mean > 0 else float("nan"),   # spread of the voxels in the VOI
         "nrmse_pct": 100.0 * float(np.sqrt(((v - r) ** 2).mean())) / denom,
         "volume_ml": float(mask.sum() * voxel_ml),
     }
@@ -77,6 +79,7 @@ def summarize(rows: list[dict], ref_rows: dict) -> list[dict]:
             "bed": bed, "voi": voi, "retain_pct": 100.0 * p, "time_per_view_s": g[0]["time_per_view_s"],
             "n_real": n, "bias_pct": bias, "sd_realizations_pct": sd_cond, "sd_true_est_pct": sd_true,
             "total_error_pct": total_err, "nrmse_pct": float(np.mean([x["nrmse_pct"] for x in g])),
+            "voxel_cov_pct": float(np.mean([x.get("cov_pct", float("nan")) for x in g])),
         })
     return out
 

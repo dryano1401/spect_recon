@@ -13,7 +13,12 @@ import analysis
 import ct as ctmod
 import filters as flt
 import pipeline as pl
+import rtstruct
 from recon import ReconConfig
+
+
+NO_CT = "CT: none (looked next to the projections)"
+RECON_HINT = "Reconstruct the reference, then the thinned preview, to compare them."
 
 
 class ReconMixin:
@@ -26,17 +31,40 @@ class ReconMixin:
         self.study_summary: list[dict] = []
         self.study_unit = ""
         self._recon_seconds: float | None = None   # wall time of the last single reconstruction
+        self._init_organ_runs()
+
+    def reset_recon(self):
+        """New patient: drop the CT, the reconstructions and the study results.  Reconstruction settings are kept, except
+        the row crop, which was chosen on the previous patient's image."""
+        self.ctx.close()
+        self.ctx = pl.ReconContext(None)
+        self.ct_for = None
+        self.ct_lbl.setText(NO_CT)
+        self._update_struct_label()
+        self.clear_organ_runs()
+        self.ref_recon, self.prev_recon = {}, {}
+        self._disp_cache.clear()
+        self._recon_seconds = None
+        self.rows_chk.setChecked(False)
+        for a in self.recon_axes.ravel():
+            a.clear()
+            a.set_axis_off()
+        self.recon_plot.canvas.draw_idle()
+        self.recon_info.setText(RECON_HINT)
+        self.recon_status.setText("")
+        self.set_study([], "")
 
     # ================================================================== left-panel group
     def _build_recon_group(self):
         g = QtWidgets.QGroupBox("3. Reconstruction (OSEM)")
         v = QtWidgets.QVBoxLayout(g)
-        self.ct_lbl = QtWidgets.QLabel("CT: none (looked next to the projections)")
+        self.ct_lbl = QtWidgets.QLabel(NO_CT)
         self.ct_lbl.setWordWrap(True)
         ct_btn = QtWidgets.QPushButton("Select CT folder...")
         ct_btn.clicked.connect(self.choose_ct)
         v.addWidget(self.ct_lbl)
         v.addWidget(ct_btn)
+        v.addLayout(self._build_struct_row())
 
         row = QtWidgets.QHBoxLayout()
         self.ac_chk = QtWidgets.QCheckBox("CT attenuation")
@@ -222,6 +250,48 @@ class ReconMixin:
         self.ctx = pl.ReconContext(sorted(files))
         self.ct_for = str(h.get("FrameOfReferenceUID", ""))
         self.ct_lbl.setText(f"CT: {h.get('SeriesDescription', '?').strip()} ({len(files)} slices)")
+        self._after_ct_changed()
+
+    # ================================================================== organs of the structure set
+    def _organs_for(self, ps, rows, log=None) -> dict:
+        """{organ: mask} for a reconstruction of `ps` over `rows` ({} without structures or when they cannot be placed)."""
+        if self.ctx.structures is None:
+            return {}
+        try:
+            return self.ctx.organ_masks(ps, rows, log)
+        except Exception as exc:  # noqa: BLE001
+            if log:
+                log(f"Organ contours not used: {exc}")
+            return {}
+
+    def _set_organs(self, res: dict, organs: dict):
+        res["organs"] = {k: m for k, m in organs.items() if m.shape == res["vol"].shape}
+        res["organ_cores"] = {k: rtstruct.core(m) for k, m in res["organs"].items()}
+
+    def _structures_changed(self):
+        """Place the (new) organs on the reconstructions that exist; the Organs table keeps its earlier columns."""
+        if not hasattr(self, "recon_plot"):
+            return
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+            for key, ref in self.ref_recon.items():
+                ps = next((p for p in self.sets if p.key == key), None)
+                if ps is not None:
+                    self._set_organs(ref, self._organs_for(ps, ref["rows"]))
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.refresh_view()
+
+    def _organ_run(self, ps, res: dict, image: str, ref: dict | None = None):
+        """Add the organ statistics of a reconstruction to the Organs table (organs as placed on the reference)."""
+        src = ref if ref is not None and ref["vol"].shape == res["vol"].shape else res
+        masks = src.get("organs") or {}
+        if not masks:
+            return
+        vox_ml = (float(ps.header.PixelSpacing[0]) / 10.0) ** 3
+        rows = rtstruct.organ_stats(res["vol"], masks, vox_ml, ref["vol"] if src is ref and ref is not res else None,
+                                    src.get("organ_cores"))
+        self.add_organ_run(ps.name, image, res["plan"].cfg, res["unit"], rows)
 
     def _check_recon_ready(self, ps, plan) -> bool:
         if plan.cfg.attenuation:
@@ -280,17 +350,20 @@ class ReconMixin:
                                                cancel=cancel, log=log,
                                                progress=lambda d, t: progress(d, t, f"OSEM update {d}/{t}"))
             return {"key": ps.key, "vol": vol, "raw": raw, "rows": rows, "unit": plan.unit, "plan": plan,
-                    "seconds": time.time() - t0}
+                    "seconds": time.time() - t0, "organ_masks": self._organs_for(ps, rows, log)}
 
         def done(res):
             self._recon_seconds = res["seconds"]
             res["vois"] = analysis.make_vois(res["vol"], res["plan"].voi_thresholds, res["plan"].largest_component)
             res["vox_ml"] = (float(ps.header.PixelSpacing[0]) / 10.0) ** 3
+            self._set_organs(res, res.pop("organ_masks"))
             self.ref_recon[res["key"]] = res
             self.prev_recon.pop(res["key"], None)
             self._reset_recon_sliders(res)
+            self._organ_run(ps, res, "Reference")
             self.recon_status.setText(f"Reference done in {res['seconds']:.0f} s; rows {res['rows'][0]}-{res['rows'][1]}; "
-                                      f"{', '.join(f'{k}: {int(m.sum())} voxels' for k, m in res['vois'].items())}")
+                                      f"{', '.join(f'{k}: {int(m.sum())} voxels' for k, m in res['vois'].items())}"
+                                      + (f"; {len(res['organs'])} organ(s), see the Organs tab" if res["organs"] else ""))
             self.tabs.setCurrentWidget(self.recon_tab)
             self.refresh_view()
             self._update_estimate()
@@ -322,13 +395,15 @@ class ReconMixin:
                                                cancel=cancel, log=log,
                                                progress=lambda d, t: progress(d, t, f"OSEM update {d}/{t}"))
             return {"key": ps.key, "vol": vol, "raw": raw, "rows": rows, "retain": p, "unit": plan.unit, "plan": plan,
-                    "seconds": time.time() - t0}
+                    "seconds": time.time() - t0, "organ_masks": self._organs_for(ps, rows, log) if ref is None else {}}
 
         def done(res):
             self._recon_seconds = res["seconds"]
+            self._set_organs(res, res.pop("organ_masks"))
             self.prev_recon[res["key"]] = res
             if ref is None:
                 self._reset_recon_sliders(res)
+            self._organ_run(ps, res, f"Thinned {p * 100:g}%", ref)
             self.recon_status.setText(f"Preview reconstructed in {res['seconds']:.0f} s at {p * 100:g}% retention.")
             self.tabs.setCurrentWidget(self.recon_tab)
             self.refresh_view()
@@ -374,8 +449,13 @@ class ReconMixin:
         self.disp_combo.currentIndexChanged.connect(lambda _i: self.refresh_view())
         self._disp_cache: dict = {}
         row.addWidget(self.disp_combo)
+        self.org_show = QtWidgets.QCheckBox("Organ outlines")
+        self.org_show.setChecked(True)
+        self.org_show.setToolTip("Outline the organs of the structure set (yellow); the threshold VOIs are cyan.")
+        self.org_show.toggled.connect(lambda _on: self.refresh_view())
+        row.addWidget(self.org_show)
         v.addLayout(row)
-        self.recon_info = QtWidgets.QLabel("Reconstruct the reference, then the thinned preview, to compare them.")
+        self.recon_info = QtWidgets.QLabel(RECON_HINT)
         self.recon_info.setWordWrap(True)
         v.addWidget(self.recon_info)
         self.recon_tab = w
@@ -424,6 +504,7 @@ class ReconMixin:
         vmax = float(self._display_vol(base, ps).max()) * (1.0 if self.auto_chk.isChecked() else self.vmax_spin.value() / max(ps.auto_vmax(0), 1.0))
         cmap = self.cmap_combo.currentText()
         vois = ref["vois"] if ref else {}
+        organs = (ref or prev).get("organs", {}) if self.org_show.isChecked() else {}
         disp = self.disp_combo.currentText()
         for r, (item, label) in enumerate(((ref, "Reference 100%"), (prev, f"Thinned {prev['retain'] * 100:g}%" if prev else "Thinned"))):
             if item is None:
@@ -437,11 +518,12 @@ class ReconMixin:
             axes[r, 0].set_title(f"{label}  axial z={z}")
             axes[r, 1].set_title(f"coronal y={y}")
             axes[r, 2].set_title(f"sagittal x={x}")
-            for m in vois.values():
-                if vol.shape == m.shape:
-                    for c, mm in enumerate((m[z], m[:, y, :], m[:, :, x])):
-                        if mm.any():
-                            axes[r, c].contour(mm.astype(float), levels=[0.5], colors="cyan", linewidths=0.8)
+            for masks, colour in ((vois, "cyan"), (organs, "yellow")):
+                for m in masks.values():
+                    if vol.shape == m.shape:
+                        for c, mm in enumerate((m[z], m[:, y, :], m[:, :, x])):
+                            if mm.any():
+                                axes[r, c].contour(mm.astype(float), levels=[0.5], colors=colour, linewidths=0.8)
         self.recon_plot.canvas.draw_idle()
         if ref is not None and prev is not None and ref["vol"].shape == prev["vol"].shape:
             lines = []

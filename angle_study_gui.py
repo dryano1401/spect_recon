@@ -25,7 +25,7 @@ class StudyDialog(QtWidgets.QDialog):
     """Collects a StudyConfig and an output folder.  `acquired_s` and `n_stops` describe the loaded scan."""
 
     def __init__(self, parent, acquired_s: float, n_stops: int, n_beds: int, recon_note: str, unit_s: float | None,
-                 out_dir: str = ""):
+                 out_dir: str = "", organs: tuple = ()):
         super().__init__(parent)
         self.setWindowTitle("Batch protocol study")
         self.t0, self.n, self.unit_s = acquired_s, n_stops, unit_s
@@ -41,11 +41,54 @@ class StudyDialog(QtWidgets.QDialog):
         halves = [round(acquired_s / k, 2) for k in (1, 2, 4, 8)]
         self._prev_axes: tuple | None = None
         self.dwell_edit = QtWidgets.QLineEdit(", ".join(f"{t:g}" for t in halves))
-        self.dwell_edit.setToolTip("Seconds per stop to test, separated by commas. None may exceed the acquired dwell.")
+        self.dwell_edit.setToolTip("Seconds per stop to test, separated by commas. Values above the acquired dwell need "
+                                   "the combined or the simulated data below.")
         form.addRow("Seconds per stop", self.dwell_edit)
         self.stops_edit = QtWidgets.QLineEdit(", ".join(str(k) for k in dict.fromkeys(max(n_stops // d, 2) for d in (1, 2, 3, 4))))
         self.stops_edit.setToolTip("Numbers of evenly spaced gantry stops to test, separated by commas.")
         form.addRow("Gantry stops", self.stops_edit)
+        srow = QtWidgets.QHBoxLayout()
+        self.src_chks = {}
+        for key, text, tip in (
+                ("measured", "Measured (thinning)", "The acquired counts of the chosen stops, thinned to the shorter dwell. "
+                 "Up to the acquired dwell."),
+                ("combined", "Combined stops", "The counts of neighbouring stops are added onto fewer stops, corrected for the "
+                 "change between the angles: real counts only. Stops must divide the acquired number; the dwell can reach "
+                 "the acquired dwell times the number of stops combined."),
+                ("simulated", "Simulated", "Poisson draws from the smoothed projections, at any dwell, also above the "
+                 "acquired one. Compared with the reconstruction of the smoothed projections.")):
+            c = QtWidgets.QCheckBox(text)
+            c.setToolTip(tip)
+            c.setChecked(key == "measured")
+            c.toggled.connect(lambda _b: self._rebuild())
+            srow.addWidget(c)
+            self.src_chks[key] = c
+        self.overlap_chk = QtWidgets.QCheckBox("also where measured data exist (check)")
+        self.overlap_chk.setToolTip("Runs the combined and simulated data also at dwells the measured data can give, so the "
+                                    "report can compare the three. Unticked: only above the acquired dwell.")
+        self.overlap_chk.setChecked(True)
+        self.overlap_chk.toggled.connect(lambda _b: self._rebuild())
+        srow.addWidget(self.overlap_chk)
+        srow.addStretch(1)
+        form.addRow("Data from", srow)
+        self.outline_chk = QtWidgets.QCheckBox("Outline check: draw the VOIs on each short scan's augmented image")
+        self.outline_chk.setToolTip(
+            "Tests working from a short scan alone: the lesions are looked for on the augmented image of the short scan\n"
+            "(its projections smoothed, then reconstructed) and the numbers are taken from the short scan inside the VOIs\n"
+            "drawn there. Compared with VOIs drawn on the short scan's own image and with the VOIs of the reference.\n"
+            "Applies to the measured protocols and doubles their work.")
+        self.outline_chk.toggled.connect(lambda _b: self._estimate())
+        form.addRow("", self.outline_chk)
+        self.organs_chk = QtWidgets.QCheckBox(
+            f"Organ VOIs from the structure set ({len(organs)}: {', '.join(organs[:4])}{', ...' if len(organs) > 4 else ''})"
+            if organs else "Organ VOIs from a structure set (none loaded: Structures... in section 1)")
+        self.organs_chk.setToolTip(
+            "Adds every organ of the RT structure set as a VOI: bias and SD of its total for each protocol, and the voxel "
+            "noise inside it.\nThe organs count with the hot-spot VOIs against the tolerance. Adding them to a finished "
+            "study reconstructs the protocols again; the reference is kept.")
+        self.organs_chk.setEnabled(bool(organs))
+        self.organs_chk.setChecked(bool(organs))
+        form.addRow("", self.organs_chk)
         v.addLayout(form)
         v.addWidget(QtWidgets.QLabel("Tick the combinations to run (rows: stops, columns: seconds per stop):"))
         self.grid = QtWidgets.QTableWidget()
@@ -89,8 +132,19 @@ class StudyDialog(QtWidgets.QDialog):
         tol.addWidget(self.tol_sd)
         tol.addStretch(1)
         form2.addRow("VOI tolerance", tol)
-        self.save_vol = QtWidgets.QCheckBox("Also save the reference and each protocol's first draw as NumPy volumes")
-        form2.addRow(self.save_vol)
+        self.save_vol = QtWidgets.QCheckBox("NumPy (volumes/)")
+        self.save_vol.setToolTip("Writes the reference and the first draw of each protocol as .npy files (slices x rows x "
+                                 "columns, counts per view per voxel) into the subfolder volumes of the results folder.")
+        self.save_dcm = QtWidgets.QCheckBox("DICOM for a viewer (volumes_dicom/)")
+        self.save_dcm.setToolTip("Writes the same volumes as DICOM. These files carry the header of the scan, including "
+                                 "the patient's identity,\nunlike everything else in the results folder: leave that "
+                                 "subfolder out of anything you share.")
+        self.save_vol.setChecked(True)
+        vrow = QtWidgets.QHBoxLayout()
+        vrow.addWidget(self.save_vol)
+        vrow.addWidget(self.save_dcm)
+        vrow.addStretch(1)
+        form2.addRow("Save reconstructed volumes", vrow)
         orow = QtWidgets.QHBoxLayout()
         self.out_edit = QtWidgets.QLineEdit(out_dir)
         self.out_edit.setPlaceholderText("Folder for the results (a study is continued if the folder already holds one)")
@@ -121,10 +175,29 @@ class StudyDialog(QtWidgets.QDialog):
         if d:
             self.out_edit.setText(d)
 
+    def _sources(self) -> tuple:
+        return tuple(k for k, c in self.src_chks.items() if c.isChecked())
+
     def _axes(self):
-        secs = sorted((t for t in _list(self.dwell_edit.text()) if 0 < t <= self.t0 * 1.005), reverse=True)
+        top = self.t0 * 1.005 if self._sources() in ((), ("measured",)) else self.t0 * 1000.0
+        secs = sorted((t for t in _list(self.dwell_edit.text()) if 0 < t <= top), reverse=True)
         stops = sorted((k for k in _list(self.stops_edit.text(), int) if 2 <= k <= self.n), reverse=True)
         return secs, stops
+
+    def _base(self, **kw) -> st.StudyConfig:
+        return st.StudyConfig(realizations=self.draws.value(), seed=self.seed.value(), tol_bias_pct=self.tol_bias.value(),
+                              tol_sd_pct=self.tol_sd.value(), save_volumes=self.save_vol.isChecked(),
+                              save_dicom=hasattr(self, "save_dcm") and self.save_dcm.isChecked(),
+                              sources=self._sources() or ("measured",), overlap_check=self.overlap_chk.isChecked(),
+                              outline_check=hasattr(self, "outline_chk") and self.outline_chk.isChecked(),
+                              organs=hasattr(self, "organs_chk") and self.organs_chk.isChecked(), **kw)
+
+    def _made_by(self, t: float, k: int) -> list[str]:
+        """Data sources that give a protocol for this cell."""
+        try:
+            return [p.source for p in st.protocols_for(self._base(dwell_s=(t,), stops=(), pairs=((t, k),)), self.t0, self.n)]
+        except ValueError:
+            return []
 
     def _rebuild(self):
         try:
@@ -132,8 +205,9 @@ class StudyDialog(QtWidgets.QDialog):
         except ValueError:
             self.est.setText("Seconds and stops must be numbers separated by commas.")
             return
-        old, prev = self._ticked(), self._prev_axes
+        old, prev, could = self._ticked(), self._prev_axes, getattr(self, "_could", set())
         self._prev_axes = (secs, stops)
+        self._could = set()
         self.grid.blockSignals(True)
         self.grid.clear()
         self.grid.setRowCount(len(stops))
@@ -142,13 +216,17 @@ class StudyDialog(QtWidgets.QDialog):
         self.grid.setVerticalHeaderLabels([f"{k} stops" for k in stops])
         for i, k in enumerate(stops):
             for j, t in enumerate(secs):
-                is_ref = k == self.n and self._full(t)
-                it = QtWidgets.QTableWidgetItem("reference" if is_ref else f"{k * t / 60:.1f} min per bed")
-                if is_ref:
+                is_ref = k == self.n and self._full(t) and t <= self.t0 * 1.005
+                made = self._made_by(t, k)
+                tag = "" if made in (["measured"], []) else "  [" + " + ".join(made) + "]"
+                it = QtWidgets.QTableWidgetItem(("reference" if is_ref else f"{k * t / 60:.1f} min per bed") + tag
+                                                if made or is_ref else "not possible")
+                if not made:
                     it.setFlags(QtCore.Qt.ItemFlag.NoItemFlags)
                 else:
+                    self._could.add((t, k))
                     it.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
-                    on = prev is None or (t, k) in old or t not in prev[0] or k not in prev[1]    # new rows/columns: on
+                    on = prev is None or (t, k) in old or (t, k) not in could                   # newly possible: on
                     it.setCheckState(QtCore.Qt.CheckState.Checked if on else QtCore.Qt.CheckState.Unchecked)
                 it.setData(QtCore.Qt.ItemDataRole.UserRole, (t, k))
                 self.grid.setItem(i, j, it)
@@ -190,27 +268,25 @@ class StudyDialog(QtWidgets.QDialog):
 
     def study(self) -> st.StudyConfig:
         secs, _stops = self._axes()
-        return st.StudyConfig(dwell_s=tuple(secs), stops=(), pairs=tuple(self._ticked()) or None, custom=self._custom(),
-                              realizations=self.draws.value(), seed=self.seed.value(), tol_bias_pct=self.tol_bias.value(),
-                              tol_sd_pct=self.tol_sd.value(), save_volumes=self.save_vol.isChecked())
+        ticked = tuple(self._ticked())
+        if not ticked and self._custom():                      # only own stop sets: no grid combination at all
+            return self._base(dwell_s=tuple(secs), stops=(), pairs=None, custom=self._custom())
+        return self._base(dwell_s=tuple(secs), stops=(), pairs=ticked or None, custom=self._custom())
 
-    def _units(self) -> float:
-        s = self.study()
-        units = 1.0
-        for t, k in (s.pairs or ()):
-            units += (1 if self._full(t) else s.realizations) * k / self.n
-        for _name, text in s.custom:
-            try:
-                import angle_info as ai
-                k = len(ai.parse_stops(text, self.n))
-            except Exception:  # noqa: BLE001
-                k = self.n
-            units += sum((1 if self._full(t) else s.realizations) * k / self.n for t in s.dwell_s)
-        return units
+    def _protocols(self) -> list:
+        if not self._ticked() and not self._custom():
+            return []
+        try:
+            return st.protocols_for(self.study(), self.t0, self.n)
+        except Exception:  # noqa: BLE001  (a half-typed own stop set, ...)
+            return []
 
     def _estimate(self):
-        n = len(self._ticked()) + len(self._custom()) * len(self._axes()[0])
-        units = self._units()
+        if not hasattr(self, "est"):
+            return
+        prot = self._protocols()
+        n = len(prot)
+        units = st.work_units(prot, self.study(), self.n) if prot else 0.0
         txt = f"{n} protocol(s): the work of about {units:.1f} whole-body reconstructions of the full scan"
         if self.unit_s:
             s = units * self.unit_s
@@ -246,8 +322,12 @@ class StudyMixin:
         if self.state is not None and self.state.get("recon_s"):       # time of one bed's reference -> all beds, all rows
             r0, r1 = self.state["rows"]
             unit = self.state["recon_s"] * 80.0 / max(r1 - r0, 1) * len(self.sets)
+        ss = self.ctx.structures
+        if ss is not None and not self.ctx.ct_files:
+            ss = None
         dlg = StudyDialog(self, self._acq_s(), ps.n_view, len(self.sets), note, unit,
-                          str(self.settings.value("study_out", "")))
+                          str(self.settings.value("study_out", "")),
+                          organs=tuple(self.ctx.organ_names or ss.names()) if ss is not None else ())
         if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
         study, out = dlg.study(), Path(dlg.out_edit.text().strip())
@@ -270,6 +350,15 @@ class StudyMixin:
                       f"({best['scan_time_pct_of_reference']:.0f} % of the full scan time)."
                       if best else "No protocol with measured noise kept every VOI within tolerance.")
                    + f"\n\nReport, tables and figures are in\n{out}")
+            v = res.get("volumes") or {}
+            if v.get("numpy") or v.get("dicom"):
+                msg += ("\n\nReconstructed volumes (reference and the first draw of each protocol): "
+                        + " and ".join(f"{v[k]} in the subfolder {v['folder_' + k]}" for k in ("numpy", "dicom") if v.get(k))
+                        + ".")
+            else:
+                msg += ("\n\nNo reconstructed volumes were saved. To get them, run the study again into the same folder "
+                        "with a format ticked under 'Save reconstructed volumes': only the first draw of each protocol "
+                        "is reconstructed again.")
             self.job_lbl.setText(f"Protocol study written to {out}")
             box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Information, "Batch protocol study", msg, parent=self)
             opn = box.addButton("Open folder", QtWidgets.QMessageBox.ButtonRole.ActionRole)

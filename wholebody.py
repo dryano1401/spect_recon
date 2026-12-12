@@ -20,6 +20,7 @@ import numpy as np
 from scipy import ndimage as ndi
 
 import angle_info as ai
+import simcounts as sim
 from recon import ReconConfig, view_table
 from spect_io import ProjectionSet
 
@@ -213,8 +214,20 @@ def reconstruct_wholebody(ctx, sets: list[ProjectionSet], cfg: ReconConfig, sele
     ctx         pipeline.ReconContext (CT, attenuation maps, projector cache)
     cfg         reconstruction settings; its row range is replaced per bed by the rows inside the field of view
     selections  dicts with "name" and "stops" (0-based stops of the bed `ref`); other keys are passed through.
-                "dwell" (default 1) is the fraction of the acquired dwell to use at each stop: below 1 every bed is
-                thinned to that dwell (angle_info.thinned_scan with `seed`) before it is reconstructed.
+                "dwell" (default 1) is the dwell at each stop as a fraction of the acquired dwell.
+                "source" (default "measured") says where the data of the stops come from:
+                  "measured"   the acquired counts of those stops; a dwell below 1 thins every bed to it
+                               (angle_info.thinned_scan with `seed`)
+                  "combined"   the counts of all stops moved onto those stops (simcounts.combine_scan), so the dwell
+                               may reach n_stops / len(stops); "correct" (default True) adds the angular correction
+                  "simulated"  Poisson draws from the smoothed projections (simcounts), at any dwell;
+                               "noise_free" uses the smoothed projections themselves
+                  "augmented"  the measured scan of those stops at that dwell (the same draw as "measured"), with
+                               its projections smoothed (simcounts.smoothed_mean on those stops alone): a cleaner
+                               image of the short scan to look at, not one to take numbers from
+                "smooth_mm" / "smooth_min_mm" / "smooth_stops" / "smooth_knee" set the smoothing of the projections
+                for the last two (simcounts.smoothed_mean: widest FWHM, finest FWHM, sigma across stops, counts a
+                kernel must gather).
     Stops are matched between beds by gantry angle.  Volumes are in counts per view per voxel at the dwell of the
     head-most bed.
 
@@ -232,17 +245,11 @@ def reconstruct_wholebody(ctx, sets: list[ProjectionSet], cfg: ReconConfig, sele
             raise InterruptedError
         log(f"{b.ps.name}: building the projector for rows {b.rows[0]}-{b.rows[1]} ...")
         system = ctx.system(b.ps, ReconConfig(**{**cfg.__dict__, "rows": b.rows}), log=log)
-        sv, ns = ai.stop_of_view(system), ai.n_stops(system)
-        data: dict[float, tuple] = {}                       # dwell fraction -> (photopeak projections, scatter)
+        ns = ai.n_stops(system)
+        data: dict = {}                                     # data of this bed that several selections share
         for i, (sel, st) in enumerate(zip(selections, sts)):
             log(f"{b.ps.name}: {sel['name']}")
-            p = float(min(max(sel.get("dwell", 1.0), 1e-6), 1.0))
-            if p not in data:
-                counts = ai.thinned_scan(b.ps, p, seed)
-                data[p] = (system.projections(counts), system.scatter_estimate(counts))
-            P, S = data[p]
-            w = np.zeros(ns, np.float32)
-            w[st] = p
+            P, S, w_view = selection_data(system, sel, st, seed, data)
             cost = len(st) / ns * b.n
             base = done
 
@@ -250,7 +257,7 @@ def reconstruct_wholebody(ctx, sets: list[ProjectionSet], cfg: ReconConfig, sele
                 if progress is not None:
                     progress(int(round(1000 * (base + cost * d / max(t, 1)) / max(total, 1e-9))), 1000, name)
 
-            vols[i].append(ai.osem_weighted(system, None, w[sv], P=P, S=S, cancel=cancel, progress=step))
+            vols[i].append(ai.osem_weighted(system, None, w_view, P=P, S=S, cancel=cancel, progress=step))
             done += cost
     items, bed_volumes = [], {}
     for i, sel in enumerate(selections):
@@ -258,6 +265,77 @@ def reconstruct_wholebody(ctx, sets: list[ProjectionSet], cfg: ReconConfig, sele
                       "bed_stops": {b.ps.name: np.sort(sts[i]) for b, sts in zip(plan.beds, per_bed)}})
         bed_volumes[sel["name"]] = vols[i]
     return {"plan": plan, "items": items, "bed_volumes": bed_volumes}
+
+
+def selection_data(system, sel: dict, stops: np.ndarray, seed: int, memo: dict) -> tuple:
+    """(photopeak projections, scatter estimate or None, dwell weight per projector view) of one selection on one bed.
+
+    `stops` are the bed's own stops.  `memo` keeps what selections of the same bed share (see reconstruct_wholebody).
+    """
+    ps = system.ps
+    src = sel.get("source", "measured")
+    d = float(sel.get("dwell", 1.0))
+    sv, ns = ai.stop_of_view(system), ai.n_stops(system)
+    lo = sel.get("smooth_min_mm", 0.0)                       # None: one smoothing everywhere
+    smooth = (float(sel.get("smooth_mm", 20.0)), float(sel.get("smooth_stops", 0.5)), None if lo is None else float(lo),
+              float(sel.get("smooth_knee", 25.0)))
+
+    def mean():
+        if ("mean",) + smooth not in memo:
+            memo[("mean",) + smooth] = sim.smoothed_mean(ps, *smooth)
+        return memo[("mean",) + smooth]
+
+    w = np.zeros(ns, np.float32)
+    if src == "measured":
+        p = float(min(max(d, 1e-6), 1.0))
+        key = ("measured", p)
+        if key not in memo:
+            counts = ai.thinned_scan(ps, p, seed)
+            memo[key] = (system.projections(counts), system.scatter_estimate(counts))
+        w[stops] = p
+        return (*memo[key], w[sv])
+    if src == "augmented":
+        p = float(min(max(d, 1e-6), 1.0))
+        own = np.sort(np.asarray(stops, int))
+        key = ("augmented", p, tuple(int(v) for v in own)) + smooth
+        if key not in memo:
+            counts = sim.smoothed_mean(ps, *smooth, counts=ai.thinned_scan(ps, p, seed), stops=own)
+            memo[key] = (system.projections(counts), system.scatter_estimate(counts))
+        w[stops] = p
+        return (*memo[key], w[sv])
+    if src == "simulated":
+        if d <= 0:
+            raise ValueError("simulated data need a dwell above 0")
+        free = bool(sel.get("noise_free", False))
+        key = ("simulated", round(d, 6), free) + smooth
+        if key not in memo:
+            counts = mean() * np.float32(d) if free else sim.poisson_scan(mean(), d, ai.rng_for(seed, "simulate", round(d, 6), ps.key))
+            memo[key] = (system.projections(counts), system.scatter_estimate(counts))
+        w[stops] = d
+        return (*memo[key], w[sv])
+    if src == "combined":
+        q = d * len(stops) / ns                             # share of all the acquired counts that the scan uses
+        if q > 1.0 + 5e-3:
+            raise ValueError(f"{ps.name}: {len(stops)} combined stops hold at most {ns / len(stops):g} times the acquired "
+                             f"dwell, {d:g} was asked for")
+        q = min(q, 1.0)
+        correct = bool(sel.get("correct", True))
+        key = ("combined", round(q, 6), tuple(int(v) for v in np.sort(stops)), correct) + (smooth if correct else ())
+        if key not in memo:
+            comb = sim.combine_scan(ps, stops, q, ai.rng_for(seed, "combine", round(q, 6), len(stops), ps.key))
+            P = system.projections(comb["counts"])
+            if correct:                                     # move the neighbours' expected counts to the kept angle
+                c = sim.combine_correction(ps, mean(), comb)
+                S = system.scatter_estimate(comb["counts"].astype(np.float32) - c)
+                cp = system.projections(c)
+                P = P + np.maximum(-cp, 0.0)                 # data + c-  ~  w A f + S + c+   (all terms stay >= 0)
+                S = np.maximum(cp, 0.0) + (np.maximum(S, 0.0) if S is not None else 0.0)
+            else:
+                S = system.scatter_estimate(comb["counts"])
+            vt = system.vt
+            memo[key] = (P, S, comb["weight"][vt.det.astype(int) * ps.n_view + vt.view.astype(int)])
+        return memo[key]
+    raise ValueError(f"unknown data source '{src}'")
 
 
 def _match(ref: ProjectionSet, bed: ProjectionSet, stops) -> np.ndarray:

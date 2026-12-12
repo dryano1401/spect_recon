@@ -25,7 +25,8 @@ from angle_stats_gui import StatsMixin  # noqa: E402
 from angle_study_gui import StudyMixin  # noqa: E402
 from angle_sug_gui import SuggestMixin  # noqa: E402
 import pipeline as pl  # noqa: E402
-from gui import JobWorker, PlotPanel  # noqa: E402
+from gui import JobWorker, PlotPanel, ask_other_study, other_study  # noqa: E402
+from gui_structs import StructuresMixin, describe_cfg, write_organ_csv  # noqa: E402
 from recon import ReconConfig  # noqa: E402
 from spect_io import NotProjectionData, ProjectionSet, scan_for_projections  # noqa: E402
 
@@ -34,7 +35,9 @@ COLORS = {"uniform": "tab:gray", "proportional": "tab:blue", "crb_optimal": "tab
           "sparse_greedy": "tab:purple"}
 
 
-class AngleWindow(SuggestMixin, SelectionMixin, StatsMixin, StudyMixin, QtWidgets.QMainWindow):
+class AngleWindow(SuggestMixin, SelectionMixin, StatsMixin, StudyMixin, StructuresMixin, QtWidgets.QMainWindow):
+    TITLE = APP
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP)
@@ -122,8 +125,12 @@ class AngleWindow(SuggestMixin, SelectionMixin, StatsMixin, StudyMixin, QtWidget
         b1.clicked.connect(self.open_files)
         b2 = QtWidgets.QPushButton("Open folder...")
         b2.clicked.connect(self.open_folder)
+        b3 = QtWidgets.QPushButton("New patient (clear all)")
+        b3.setToolTip("Clears the loaded beds, the CT and every result, ready for the next patient. Settings are kept.")
+        b3.clicked.connect(lambda _checked=False: self.new_patient())
         row.addWidget(b1)
         row.addWidget(b2)
+        row.addWidget(b3)
         v.addLayout(row)
         self.bed_combo = QtWidgets.QComboBox()
         self.bed_combo.currentIndexChanged.connect(self.on_bed_changed)
@@ -139,6 +146,7 @@ class AngleWindow(SuggestMixin, SelectionMixin, StatsMixin, StudyMixin, QtWidget
         crow.addWidget(self.ct_lbl, 1)
         crow.addWidget(cb)
         v.addLayout(crow)
+        v.addLayout(self._build_struct_row())
 
         form = QtWidgets.QFormLayout()
         corr = QtWidgets.QHBoxLayout()
@@ -379,17 +387,23 @@ class AngleWindow(SuggestMixin, SelectionMixin, StatsMixin, StudyMixin, QtWidget
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
             found, skipped = scan_for_projections([Path(p) for p in paths])
-            added = 0
+            new: list[ProjectionSet] = []
             for f in found:
                 if any(ps.path == f for ps in self.sets):
                     continue
                 try:
-                    self.sets.append(ProjectionSet(f))
-                    added += 1
+                    new.append(ProjectionSet(f))
                 except (NotProjectionData, Exception) as exc:  # noqa: BLE001
                     skipped.append((f, str(exc)))
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
+        if other_study(self.sets, new):                       # the next patient: do not mix it with the loaded one
+            ans = self._ask_other_study()
+            if ans == "cancel" or (ans == "new" and not self.new_patient(confirm=False)):
+                self.statusBar().showMessage("Nothing loaded.")
+                return
+        self.sets.extend(new)
+        added = len(new)
         if paths:
             p0 = Path(paths[0])
             self.settings.setValue("last_dir", str(p0 if p0.is_dir() else p0.parent))
@@ -406,6 +420,45 @@ class AngleWindow(SuggestMixin, SelectionMixin, StatsMixin, StudyMixin, QtWidget
                 self._set_ct(groups)
         self._draw_stats()
         self.statusBar().showMessage(f"Loaded {added} projection set(s)" + (f", skipped {len(skipped)} file(s)" if skipped else ""))
+
+    def _ask_other_study(self) -> str:
+        return ask_other_study(self, APP)
+
+    def new_patient(self, confirm: bool = True) -> bool:
+        """Forget the loaded beds, the CT and every result, ready for the next patient.  Settings are kept, except the
+        row crop, which was chosen on the previous patient's image."""
+        if self._thread is not None:
+            QtWidgets.QMessageBox.information(self, APP, "A job is running. Cancel it or wait for it to finish first.")
+            return False
+        results = (self.state is not None or self.eval_res is not None or self.sug_res is not None
+                   or bool(self._sel_store) or self._dt_impact is not None)
+        if confirm and results:
+            ans = QtWidgets.QMessageBox.question(
+                self, APP, "Clear the loaded beds, the CT and all results, to start the next patient?\n\n"
+                "Results that were not saved are lost. Settings are kept.")
+            if ans != QtWidgets.QMessageBox.StandardButton.Yes:
+                return False
+        self._sel_timer.stop()
+        self.sets = []
+        self.ctx.close()
+        self.ctx = pl.ReconContext(None)
+        self.ct_for = ""
+        self.ct_lbl.setText("CT: none")
+        self._update_struct_label()
+        self.bed_combo.blockSignals(True)
+        self.bed_combo.clear()
+        self.bed_combo.blockSignals(False)
+        self.data_lbl.setText("")
+        self.rows_chk.setChecked(False)
+        self.r0_spin.setValue(0)
+        self._stats_cache, self._dt_impact = {}, None
+        self.on_bed_changed(-1)                 # drops the reference, designs, selections and suggestions
+        self._redraw_all()
+        self._draw_stats()
+        self.progress.setVisible(False)
+        self.job_lbl.setText("")
+        self.statusBar().showMessage("Cleared. Open the next patient's projection files.")
+        return True
 
     def cur(self) -> ProjectionSet | None:
         i = self.bed_combo.currentIndex()
@@ -448,6 +501,34 @@ class AngleWindow(SuggestMixin, SelectionMixin, StatsMixin, StudyMixin, QtWidget
         self.ctx = pl.ReconContext(sorted(files))
         self.ct_for = str(h.get("FrameOfReferenceUID", ""))
         self.ct_lbl.setText(f"CT: {str(h.get('SeriesDescription', '?')).strip()} ({len(files)} slices)")
+        self._after_ct_changed()
+
+    def save_organs_csv(self, folder: Path, stamp: str) -> str | None:
+        """Organ statistics of the all-stops reference and of every reconstructed selection of this bed."""
+        ps = self.cur()
+        if ps is None or self.state is None or self.ctx.structures is None:
+            return None
+        import rtstruct
+        st = self.state
+        masks = {k: m for k, m in self.ctx.organ_masks(ps, st["rows"]).items() if m.shape == st["ref"].shape}
+        if not masks:
+            return None
+        cores = {k: rtstruct.core(m) for k, m in masks.items()}
+        vox_ml = (float(ps.header.PixelSpacing[0]) / 10.0) ** 3
+        runs = []
+        for r in self._sel_rows():
+            if not r["done"] or r.get("vol") is None or r["vol"].shape != st["ref"].shape:
+                continue
+            ref = None if r["kind"] == "all" else st["ref"]
+            runs.append({"run": len(runs) + 1, "bed": ps.name,
+                         "image": f"{r['name']} ({r['n']} stops x {r['dwell_s']:.2f} s)", "settings": describe_cfg(st["cfg"]),
+                         "unit": "counts per view per voxel",
+                         "rows": rtstruct.organ_stats(r["vol"], masks, vox_ml, ref, cores)})
+        if not runs:
+            return None
+        name = f"angle_organs_{stamp}.csv"
+        write_organ_csv(folder / name, runs)
+        return name
 
     # ================================================================== settings
     def _cfg(self) -> ReconConfig:
@@ -700,6 +781,13 @@ class AngleWindow(SuggestMixin, SelectionMixin, StatsMixin, StudyMixin, QtWidget
         if sug:
             files.append(sug)
         files += self.save_stats_csv(Path(d), stamp)
+        try:
+            org = self.save_organs_csv(Path(d), stamp)
+        except Exception as exc:  # noqa: BLE001
+            org = None
+            self.statusBar().showMessage(f"Organ statistics not saved: {exc}")
+        if org:
+            files.append(org)
         if self.eval_res:
             with open(Path(d) / f"angle_eval_{stamp}.csv", "w", newline="") as fh:
                 rows = self.eval_res["rows"]
@@ -936,6 +1024,11 @@ HELP_HTML = """
 <p>Which gantry angles carry the information about a target VOI? Can a chosen subset of the acquired angles,
 evenly spaced or not, give the same result as the full acquisition? And, separately, would a different split of the
 dwell time between angles help?</p>
+<h3>Next patient</h3>
+<p><b>New patient (clear all)</b> removes the loaded beds, the CT and every result, so nothing of the previous patient
+is carried over. The settings stay, except the row limit, which was set on the previous image. Opening files adds them
+to the loaded beds when they belong to the same study; files of a different study ask whether to start a new patient
+or to add them.</p>
 <h3>Batch protocol study</h3>
 <p><b>Batch protocol study (times x stops)...</b> runs a mix of seconds per stop and numbers of evenly spaced stops
 that you tick in a grid. Every combination is made from the loaded scan (unused stops dropped, shorter dwell by
@@ -946,6 +1039,39 @@ VOIs round the local maxima. The results folder receives a report with a methods
 number, and figures as PNG and PDF. Nothing identifying is written (no names, dates or file paths). A stopped study
 continues where it was when it is run again into the same folder. The same study runs without the window with
 <code>python study_main.py</code> (see the README).</p>
+<p><b>Data from</b> chooses where the counts of a protocol come from. <i>Measured</i> is the thinning above and stops
+at the acquired seconds per stop. <i>Combined stops</i> adds the counts of neighbouring stops onto fewer stops (24
+stops with up to twice the acquired dwell, 16 with three times, 12 with four times): real counts only, corrected for
+the change of the projection between the neighbouring angles. <i>Simulated</i> draws new scans from the smoothed
+projections at any seconds per stop, also above the acquired value; they are scans of the smoothed projections, so
+they are compared with the reconstruction of those (the simulated reference) and the report says how far that is from
+the measured reference. With <b>also where measured data exist</b> ticked, a protocol is run from every source that
+can make it and the report compares them, which shows how far the other two can be trusted on this scan. Each grid
+cell names the sources that will run it.</p>
+<p><b>Save reconstructed volumes</b> writes the reference and the first draw of each protocol into the results folder:
+as NumPy files in the subfolder <code>volumes</code> (ticked by default) and, if you tick it, as DICOM for an image
+viewer in <code>volumes_dicom</code>. The DICOM files carry the header of the scan, including the patient's identity,
+unlike everything else in the results folder. Volumes of a study that already ran can be had by running it again into
+the same folder: only the first draw of each protocol is reconstructed again.</p>
+<p><b>Outline check</b> tests working from a short scan alone. For every draw of every measured protocol an
+<i>augmented image</i> is made (the projections of that short scan smoothed, then reconstructed), the hot-spot VOIs are
+drawn anew on it, and the numbers are taken from the short scan's own reconstruction inside them. The report compares
+this with VOIs drawn on the short scan's own image and with the VOIs of the reference: how many reference VOIs were
+found, how well the outlines overlap, and the error of the VOI totals. No number is taken from the augmented image
+itself. It doubles the work of the measured protocols and can be added to a finished study in the same folder.</p>
+<p><b>Organ VOIs from the structure set</b> adds every organ of the loaded RT structure set (Structures... under the
+CT, section 1) as a VOI. The organs are counted with the hot-spot VOIs against the tolerance, and the report lists
+for each organ and protocol the bias and SD of its total, the spread of the voxel values inside it, and the RMS voxel
+difference from the reference. Adding organs to a finished study reconstructs the protocols again; the reference is
+kept.</p>
+<h3>Organs from an RT structure set</h3>
+<p><b>Structures...</b> under the CT loads an RT structure set (RTSTRUCT) that was drawn on the CT; one found next to
+the CT is loaded with it. Choose which structures count as organs. The contours are placed on the SPECT grid through
+the CT (the grid the attenuation map is sampled on); a voxel belongs to an organ when at least half of it lies inside
+the contour. The organs are used by the batch protocol study, and <i>Save results</i> writes
+<code>angle_organs_*.csv</code> with every organ in the reference and in each reconstructed selection: mean, voxel
+spread (CoV), total, maximum, and the differences from the reference. The CoV holds noise, uptake pattern and edge,
+so compare it between reconstructions of one organ.</p>
 <h3>Scatter multiplier k</h3>
 <p>The scatter estimate is k &times; (photopeak width / scatter-window width) &times; the lower-window counts, smoothed.
 <b>k = 0.5</b> (the default) is the standard triple-energy-window formula with an empty upper window; with the 20%

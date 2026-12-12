@@ -25,6 +25,7 @@ from matplotlib.figure import Figure  # noqa: E402
 
 import pipeline as pl  # noqa: E402
 from gui_recon import ReconMixin  # noqa: E402
+from gui_structs import StructuresMixin  # noqa: E402
 from spect_io import NotProjectionData, ProjectionSet, scan_for_projections  # noqa: E402
 from thinning import binomial_z, spawn_rng, thin_frames  # noqa: E402
 
@@ -90,7 +91,30 @@ class PlotPanel(QtWidgets.QWidget):
         lay.addWidget(self.canvas, 1)
 
 
-class MainWindow(ReconMixin, QtWidgets.QMainWindow):
+def other_study(loaded, new) -> bool:
+    """True if none of the new projection sets belongs to a study that is already loaded (the next patient)."""
+    uid = lambda ps: str(ps.header.get("StudyInstanceUID", ""))                      # noqa: E731
+    have, got = {uid(ps) for ps in loaded} - {""}, {uid(ps) for ps in new} - {""}
+    return bool(have) and bool(got) and not (have & got)
+
+
+def ask_other_study(parent, title: str) -> str:
+    """What to do with files of another study: "new" (clear what is loaded first), "add" or "cancel"."""
+    box = QtWidgets.QMessageBox(parent)
+    box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+    box.setWindowTitle(title)
+    box.setText("These files are from a different study than the data that is loaded.")
+    box.setInformativeText("Start a new patient (clears the loaded data, the CT and all results), or add them to what "
+                           "is loaded?")
+    new = box.addButton("New patient (clear loaded)", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+    add = box.addButton("Add to loaded", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+    box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(new)
+    box.exec()
+    return "new" if box.clickedButton() is new else "add" if box.clickedButton() is add else "cancel"
+
+
+class MainWindow(ReconMixin, StructuresMixin, QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
@@ -160,6 +184,7 @@ class MainWindow(ReconMixin, QtWidgets.QMainWindow):
         self.tabs.addTab(self._build_stats_tab(), "Statistics")
         self.tabs.addTab(self._build_info_tab(), "DICOM info")
         self.tabs.addTab(self._build_recon_tab(), "Reconstruction")
+        self.tabs.addTab(self._build_organs_tab(), "Organs")
         self.tabs.addTab(self._build_study_tab(), "Dose study")
         self.tabs.currentChanged.connect(lambda _i: self.refresh_view())
         rv.addWidget(self.tabs, 1)
@@ -177,10 +202,12 @@ class MainWindow(ReconMixin, QtWidgets.QMainWindow):
         v.addWidget(self.list)
         row = QtWidgets.QHBoxLayout()
         for text, fn in (("Add files...", self.add_files_dialog), ("Add folder...", self.add_folder_dialog),
-                         ("Remove", self.remove_current), ("Clear", self.clear_all)):
+                         ("Remove", self.remove_current), ("New patient (clear all)", self.clear_all)):
             b = QtWidgets.QPushButton(text)
-            b.clicked.connect(fn)
+            b.clicked.connect(lambda _checked=False, f=fn: f())
             row.addWidget(b)
+        b.setToolTip("Clears the loaded datasets, the CT and every reconstruction and result, ready for the next patient. "
+                     "Settings are kept.")
         v.addLayout(row)
         return g
 
@@ -506,6 +533,7 @@ class MainWindow(ReconMixin, QtWidgets.QMainWindow):
             have = {ps.path.resolve() for ps in self.sets}
             problems = list(skipped)
             added = 0
+            new: list[ProjectionSet] = []
             for f in found:
                 if f.resolve() in have:
                     continue
@@ -519,17 +547,24 @@ class MainWindow(ReconMixin, QtWidgets.QMainWindow):
                 except Exception as exc:  # decode errors etc.
                     problems.append(f"{f.name}: {exc}")
                     continue
-                self.sets.append(ps)
-                item = QtWidgets.QListWidgetItem(f"{ps.name}   [{f.name}]  {ps.n_win}x{ps.n_det}x{ps.n_view} views, "
-                                                 f"{ps.rows}x{ps.cols}")
-                item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(QtCore.Qt.CheckState.Checked)
-                item.setToolTip(str(f))
-                self.list.addItem(item)
-                added += 1
+                new.append(ps)
                 have.add(f.resolve())
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
+        if other_study(self.sets, new):                       # the next patient: do not mix it with the loaded one
+            ans = self._ask_other_study()
+            if ans == "cancel" or (ans == "new" and not self.clear_all(confirm=False)):
+                self.statusBar().showMessage("Nothing loaded.")
+                return
+        for ps in new:
+            self.sets.append(ps)
+            item = QtWidgets.QListWidgetItem(f"{ps.name}   [{ps.path.name}]  {ps.n_win}x{ps.n_det}x{ps.n_view} views, "
+                                             f"{ps.rows}x{ps.cols}")
+            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(QtCore.Qt.CheckState.Checked)
+            item.setToolTip(str(ps.path))
+            self.list.addItem(item)
+            added += 1
         if added and self.list.currentRow() < 0:
             self.list.setCurrentRow(0)
         elif added:
@@ -554,12 +589,28 @@ class MainWindow(ReconMixin, QtWidgets.QMainWindow):
             self.on_dataset_changed(-1)
         self._update_estimate()
 
-    def clear_all(self):
+    def _ask_other_study(self) -> str:
+        return ask_other_study(self, APP_NAME)
+
+    def clear_all(self, confirm: bool = True) -> bool:
+        """New patient: forget the loaded datasets, the CT and every reconstruction and result.  Settings are kept."""
+        if self._thread is not None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "A job is running. Cancel it or wait for it to finish first.")
+            return False
+        if confirm and (self.ref_recon or self.prev_recon or self.study_summary):
+            ans = QtWidgets.QMessageBox.question(
+                self, APP_NAME, "Clear the loaded datasets, the CT and all results, to start the next patient?\n\n"
+                "Results that were not saved are lost. Settings are kept.")
+            if ans != QtWidgets.QMessageBox.StandardButton.Yes:
+                return False
         self.list.clear()
         self.sets.clear()
         self.thinned = None
+        self.reset_recon()
         self.on_dataset_changed(-1)
         self._update_estimate()
+        self.statusBar().showMessage("Cleared. Add the next patient's projection files.")
+        return True
 
     def cur(self) -> ProjectionSet | None:
         r = self.list.currentRow()
@@ -712,6 +763,8 @@ class MainWindow(ReconMixin, QtWidgets.QMainWindow):
             self._fill_stats(ps)
         elif self.tabs.currentWidget() is self.recon_tab:
             self._draw_recon(ps)
+        elif self.tabs.currentWidget() is self.organs_tab:
+            self._fill_organs()
 
     def _clear_plots(self):
         for im in (self.im_o, self.im_t):

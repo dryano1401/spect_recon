@@ -15,6 +15,11 @@ python angles_main.py                # projection-angle tool (run_angles.bat), s
 Load projections with **File > Add**, **Add folder** (only multi-frame NM `TOMO` projection sets are picked up),
 or drag and drop. A CT series in the same folder is detected automatically.
 
+**New patient (clear all)** empties the dataset list and also drops the CT, every reconstruction and the study results,
+so nothing of the previous patient is carried over; settings are kept, except the row crop. The projection-angle tool
+has the same button. In both tools, opening files of a different study than the loaded one asks whether to start a new
+patient or to add them, so beds of two patients are not mixed by accident.
+
 ## Workflow
 
 1. **Thin** (section 2): set the retained fraction or the equivalent time per view; the projections, sinogram and
@@ -90,6 +95,38 @@ Use 10 or more realizations per level; 3 to 4 give only rough SDs.
 as counts fell (+6 % at 4 s, +22 % at 1 s per view in BED1) when combined with resolution recovery; smoothing the
 estimate by 10 to 20 mm removed it (within 2 %). The default is therefore 15 mm. Keep the same reconstruction settings
 at every count level when comparing.
+
+## Organs from an RT structure set
+
+Organ contours drawn on the CT (a DICOM RT structure set, RTSTRUCT) can be used as VOIs, to see how the activity, the
+bias and the voxel noise in each organ change with the reconstruction settings and with the scan time.
+
+* **Loading.** Both tools have **Structures...** under the CT: *Load an RT structure set*, *Choose the organs*,
+  *Remove the structures*. A structure set in the folder of the CT or the projections, in the frame of reference of the
+  CT, is loaded when the CT is found (its organs only; the body outline and supports are left unticked). The CT must be
+  loaded, because the contours are placed through it. Only ROI names, types and contours are read.
+* **Placing** (`rtstruct.py`). Contours are closed polygons in axial planes, in the patient coordinates of the CT. The
+  SPECT grid is the one the attenuation map of that CT is sampled on (rotation axis on the CT centre, slices at the
+  detector rows, plus the SPECT-CT shift), so the organs lie where the CT lies in the reconstruction. In each plane all
+  polygons of an organ are filled with the even-odd rule (a contour inside another is a hole), sampled four times finer
+  than the SPECT voxel; each contour plane stands for a slab as thick as the spacing of the planes. A voxel belongs to
+  the organ when at least half of it is inside. Organs may overlap. No margin is added.
+* **Main tool.** The organs are outlined in yellow on the Reconstruction tab. Every reconstruction (reference or
+  thinned preview) adds a column to the **Organs** tab: voxel spread in the organ (CoV %, SD of the voxels over their
+  mean), the same without the outer voxel layer, mean, SD, total, maximum, and for a thinned preview the difference of
+  the mean and the RMS voxel difference from the reference. Change iterations, subsets, filter or corrections,
+  reconstruct again, and compare the columns (optionally as % change from the first). *Save CSV* writes every value.
+  In the dose study the organs are VOIs next to the threshold VOIs, also for every compared filter.
+* **Projection-angle tool.** *Save results* adds `angle_organs_*.csv`: the organs in the all-stops reference and in
+  every reconstructed selection. The batch protocol study takes the organs as VOIs (below).
+* **Reading the numbers.** The CoV inside an organ holds the image noise, the uptake pattern of the organ and its
+  edge, so it is compared between reconstructions of one organ and not between organs. The RMS voxel difference from
+  the reference holds only what a shorter scan adds. Contours follow the CT without a margin: activity that the
+  resolution spreads across the organ boundary is not recovered.
+* **Checked** on the source-test data with structure sets written by the tests (none comes with the data): a sphere
+  keeps its volume within 0.1 % and its centre within 0.1 mm; a contour traced on the CT itself lands on the
+  attenuation map on the SPECT grid (`tests/test_rtstruct.py`). Not yet tried on a structure set from a planning or
+  segmentation system.
 
 ## Caveats
 
@@ -263,6 +300,7 @@ Code: `protocol_study.py` (engine), `study_figures.py`, `study_report.py`, `stud
 python study_main.py DATA_FOLDER --out RESULTS --dwell 8,4,2,1 --stops 48,24,16,12 --draws 5
 python study_main.py DATA_FOLDER --out RESULTS --pairs 4x48,2x48,8x24      # only these: seconds x stops
 python study_main.py --out RESULTS --redraw                                # figures and report again, no reconstruction
+python study_main.py DATA_FOLDER --out RESULTS --dwell 32,16,8,4 --stops 48,24 --sources measured,combined,simulated
 ```
 
 or **Batch protocol study (times x stops)...** in the angle tool, which uses the reconstruction settings of the left
@@ -271,6 +309,41 @@ panel and lets you tick the combinations in a grid.
 * **Protocols.** Evenly spaced stops at a dwell per stop, plus optional own stop sets. A shorter dwell is a binomial
   share of every count (all energy windows together); unused stops are dropped. All loaded beds are reconstructed with
   their full row range and joined.
+* **Data sources** (`--sources`, **Data from** in the dialog). *Measured* is the above and stops at the acquired
+  dwell. Two more reach beyond the counts of one acquired stop, both made from the acquired projections alone
+  (`simcounts.py`):
+  * *Combined stops*: the counts of neighbouring stops are added onto fewer stops (48 acquired stops give 24 stops
+    with up to twice the dwell, 16 with three times, 12 with four times). Only real counts are used, each once; a
+    view halfway between two kept stops is split between them by a fair draw. The counts of a neighbour were recorded
+    a few degrees away and at another detector radius, so the expected difference (neighbours minus kept view, from
+    the smoothed projections) goes into the reconstruction as a known additive term, like scatter
+    (`--no-combine-correction` leaves it out). Compared with the same reference.
+  * *Simulated*: Poisson draws from the smoothed projections of every energy window, at any dwell, also far above the
+    acquired one. The smoothing follows the counts: each pixel takes the narrowest kernel that gathers
+    `--sim-knee-counts` counts (default 25), from none up to `--sim-smooth-mm` (20 mm), with 0.5 gantry steps across
+    neighbouring views, so hot spots stay nearly as measured and the background is filled in. These draws are scans of
+    the smoothed projections, not of the patient, so they are compared with the **simulated reference** (the smoothed
+    projections reconstructed, no noise added); the report states how far that is from the measured reference.
+    The draws are independent, so their standard deviation needs no correction.
+
+  With both ticked and **also where measured data exist** (`--no-overlap-check` to turn off) the same protocol is run
+  from every source that can make it, and the report compares them VOI by VOI (Table 6, figure 6, `checks.csv`).
+  A simulated scan holds no information that the acquired scan did not: it answers "how would a scan of this object
+  with more counts behave in this reconstruction", not "what would a longer scan have shown".
+* **Outline check** (`--outline-check`, tick box in the dialog). Tests working from a short scan alone: the lesions are
+  looked for on the **augmented image** of the short scan and the numbers are taken from the short scan itself. For
+  every draw of every measured protocol the projections of that draw (its stops only) are smoothed as above and
+  reconstructed; the hot-spot VOIs are drawn anew on that augmented image, and for comparison on the short scan's own
+  image, by the rule used on the reference. Each reference VOI is paired with the drawn VOI that overlaps it most
+  (and lies more on it than on any other reference VOI; otherwise it counts as not found). The report separates the
+  **isolated hot spots** (a VOI that holds everything connected to its peak above half the peak: lesion-like) from
+  VOIs that are pieces cut out of a larger region of similar uptake, whose outline follows the noise in any image.
+  Reported per protocol and per VOI (Tables 8 and 9, figure 7, `outline_protocols.csv`, `outline_vois.csv`): share of the
+  reference VOIs found, drawn VOIs on no reference VOI, Dice overlap, volume ratio, and the error of the VOI total
+  (short scan in the drawn VOI against the reference in the reference VOI), split into the part caused by the outline
+  and the part caused by the short scan. Figure 8 shows each short scan next to its augmented image. No number is taken
+  from an augmented image: its VOI totals are too low (Table 7). The check doubles the work of the measured protocols and
+  can be added to a finished study (same folder), which then only computes what is missing.
 * **Draws.** Each shortened protocol is repeated with independent draws (`--draws`). A protocol at the full acquired
   dwell has nothing to draw, so it runs once and its noise is not measured.
 * **Regions**, defined once on the reference after a 10 mm smoothing, the same voxels for every protocol: the whole
@@ -285,15 +358,29 @@ panel and lets you tick the combinations in a grid.
 * **Output folder.** `REPORT.md` (summary, methods text, tables, figure captions, limitations), `protocols.csv`,
   `regions.csv`, `region_results.csv`, `draws.csv`, `results.json`, five figures as 300 dpi PNG and vector PDF
   (protocol grid, bias by intensity band, VOI bias and noise by level, worst VOI against counts per projection,
-  coronal projections), and `cache/`.
+  coronal projections), and `cache/`. With other data sources: figures 1 to 3 once more per source
+  (`..._combined`, `..._simulated`), figure 6 (check of the sources) and `checks.csv`. With the outline check:
+  figures 7 and 8 and the two `outline_*.csv` files; with `--save-volumes` also each protocol's augmented volume.
+* **Reconstructed volumes.** **Save reconstructed volumes** in the dialog (`--save-volumes`, `--save-dicom`) writes the
+  reference and the first draw of each protocol: as NumPy files in `volumes/` (float32, slices x rows x columns, counts
+  per view per voxel on the scale of the acquired dwell; ticked by default in the dialog) and, when asked for, as DICOM
+  for an image viewer in `volumes_dicom/` with a `volumes_index.csv`. Volumes of a finished study can be had
+  afterwards: run it again into the same folder with a format chosen, and only the first draw of each protocol is
+  reconstructed again. The other draws are not kept as volumes.
+* **Organ VOIs** (`--rtstruct FILE`, optionally `--organs "Kidney_L,Kidney_R"`; tick box in the dialog when a structure
+  set is loaded). Every organ of the structure set becomes a VOI on the whole-body grid and is counted with the hot-spot
+  VOIs against the tolerance. The report adds Table 10 (bias and SD of each organ total per protocol) and Table 11
+  (voxel spread inside each organ, and RMS voxel difference from the reference). Adding organs to a finished study
+  reconstructs the protocols again and keeps the reference.
 * **Continuing.** Finished reconstructions are remembered in `cache/`. Running again into the same folder with the same
   data and reconstruction settings only computes what is missing, so a study can be stopped, or extended with more
   protocols or draws.
 * **Privacy.** The output holds series descriptions and acquisition parameters only: no names, IDs, dates or file
-  paths.
+  paths. The exception is `volumes_dicom/`: DICOM files carry the header of the scan, including the patient's identity,
+  so leave that subfolder out of anything that is shared.
 
-The bias is relative to the reference image, which has its own noise; regions are automatic, not organ contours;
-scan times are stops x dwell without gantry or bed motion. `REPORT.md` lists the limitations in full.
+The bias is relative to the reference image, which has its own noise; regions are automatic unless a structure set
+is loaded; scan times are stops x dwell without gantry or bed motion. `REPORT.md` lists the limitations in full.
 
 ## Tests
 

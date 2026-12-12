@@ -44,6 +44,9 @@ class ReconContext:
         self.ct_files, self.conv, self.shift = ct_files, conv or ctmod.CtToMu(), shift_mm
         self._ct: ctmod.CtVolume | None = None
         self._mu: dict = {}
+        self.structures = None                 # rtstruct.StructureSet: organ contours drawn on the CT
+        self.organ_names: tuple[str, ...] | None = None        # the ROIs in use (None: every organ of the set)
+        self._organs: dict = {}
         self._system: tuple | None = None
         self._lock = threading.Lock()
 
@@ -65,6 +68,37 @@ class ReconContext:
             self._mu[key] = ctmod.mu_on_spect_grid(c, ps.rows, ps.cols, ps.cols, float(ps.header.PixelSpacing[0]), z0,
                                                    shift_mm=self.shift, conv=self.conv)
         return self._mu[key]
+
+    def set_structures(self, ss, names=None):
+        """Use the organ contours of an RT structure set (None: no organs).  `names`: the ROIs to use."""
+        self.structures = ss
+        self.organ_names = tuple(names) if names is not None else None
+        self._organs = {}
+
+    def organ_digest(self) -> str:
+        return self.structures.digest(self.organ_names) if self.structures is not None else ""
+
+    def organ_masks(self, ps: ProjectionSet, rows: tuple[int, int], log=None) -> dict[str, np.ndarray]:
+        """{organ: mask} on the reconstruction grid of `ps`, detector rows `rows` (which may run past the detector: a
+        whole-body volume in the row numbering of its head-most bed).  The grid is the one the attenuation map is
+        sampled on, so the organs lie where the CT puts them in the reconstruction.  {} without a structure set."""
+        if self.structures is None:
+            return {}
+        if not self.ct_files:
+            raise RuntimeError("organ contours need the CT they were drawn on; no CT is loaded")
+        key = (ps.key, tuple(int(r) for r in rows), self.shift, self.organ_names)
+        if key not in self._organs:
+            import rtstruct
+            c = self.ct(log)
+            if log:
+                log("Placing the organ contours on the SPECT grid ...")
+            x, y, z = rtstruct.bed_axes(c.center_xy, float(ps.header.PixelSpacing[0]), ps.cols,
+                                        float(ps.header.DetectorInformationSequence[0].ImagePositionPatient[2]),
+                                        rows, self.shift)
+            if len(self._organs) > 8:
+                self._organs.clear()
+            self._organs[key] = rtstruct.masks_on_grid(self.structures, x, y, z, self.organ_names, slab_mm=c.dz)
+        return self._organs[key]
 
     def default_rows(self, ps: ProjectionSet, attenuation: bool, log=None) -> tuple[int, int]:
         if not attenuation:
@@ -183,6 +217,9 @@ def run_study(
                 vols = reconstruct_filtered(ctx, ps, ps.counts, 1.0, plan, specs, cancel=cancel, log=log)
                 vox_ml = (float(ps.header.PixelSpacing[0]) / 10.0) ** 3
                 vois = make_vois(vols[0], plan.voi_thresholds, plan.largest_component)
+                if ctx is not None and ctx.structures is not None:           # organs of the structure set
+                    rows_used = plan.cfg.rows or ctx.default_rows(ps, plan.cfg.attenuation, log)
+                    vois.update({k: m for k, m in ctx.organ_masks(ps, rows_used, log).items() if m.shape == vols[0].shape})
                 refs[ps.key] = (vols, vois, vox_ml)
                 for i, vol in enumerate(vols):
                     for name, m in vois.items():
@@ -191,7 +228,7 @@ def run_study(
                                      "time_per_view_s": seconds_per_view(ps, 1.0),
                                      "realization": 0, "total": float(vol[m].sum()), "nrmse_pct": 0.0,
                                      "mean": float(vol[m].mean()), "max": float(vol[m].max()), "voxels": int(m.sum()),
-                                     "volume_ml": float(m.sum() * vox_ml)})
+                                     "volume_ml": float(m.sum() * vox_ml), "cov_pct": measure(vol, vol, m, vox_ml)["cov_pct"]})
                 tick(f"reference {ps.name}")
 
         for pct in levels_pct:
@@ -232,7 +269,8 @@ def run_study(
                                 rows.append({"bed": ps.name, "voi": vname(name_v, i), "retain": p,
                                              "time_per_view_s": seconds_per_view(ps, p), "realization": r + 1,
                                              "total": ms["total"], "mean": ms["mean"], "max": ms["max"],
-                                             "nrmse_pct": ms["nrmse_pct"], "voxels": ms["voxels"], "volume_ml": ms["volume_ml"]})
+                                             "nrmse_pct": ms["nrmse_pct"], "voxels": ms["voxels"], "volume_ml": ms["volume_ml"],
+                                             "cov_pct": ms["cov_pct"]})
                         if plan.save_volumes:
                             folder.mkdir(parents=True, exist_ok=True)
                             np.save(folder / f"{ps.path.stem}_recon.npy", vols[0].astype(np.float32))
@@ -255,10 +293,11 @@ def run_study(
         with open(out_dir / f"recon_metrics_{stamp}.csv", "w", newline="") as fh:
             w = csv.writer(fh)
             w.writerow(["bed", "voi", "retain_pct", "time_per_view_s", "realization", f"voi_total_{unit}x_voxels",
-                        f"voi_mean_{unit}", f"voi_max_{unit}", "nrmse_vs_full_pct", "voxels", "volume_mL"])
+                        f"voi_mean_{unit}", f"voi_max_{unit}", "nrmse_vs_full_pct", "voxels", "volume_mL",
+                        "voxel_cov_in_voi_pct"])
             for x in rows:
                 w.writerow([x["bed"], x["voi"], x["retain"] * 100, x["time_per_view_s"], x["realization"], x["total"],
-                            x["mean"], x["max"], x["nrmse_pct"], x["voxels"], x["volume_ml"]])
+                            x["mean"], x["max"], x["nrmse_pct"], x["voxels"], x["volume_ml"], x.get("cov_pct", "")])
         message += f"\nMetrics: recon_metrics_{stamp}.csv"
     if summary:
         with open(out_dir / f"recon_summary_{stamp}.csv", "w", newline="") as fh:
